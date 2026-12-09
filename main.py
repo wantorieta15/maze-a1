@@ -5,12 +5,15 @@ Falls back to stdin/stdout when /input is missing or empty.
 
 Strategy: BFS where the whole grid is one Python big integer, so one BFS
 level is a handful of C-speed bigint ops instead of a Python loop over
-cells. Bit r*C + (C-1-c) is cell (r, c): rows are packed bottom-up and
-columns are reversed inside each row, so int(row, 2) maps directly.
+cells. Bit (R-1-r)*W + (C-c) is cell (r, c) with W = C+2: rows are packed
+bottom-up with a wall bit of padding on each side, so int(row, 2) maps
+directly and horizontal shifts cannot wrap between rows.
 Distance is the level number: no per-cell distance array, no visited
-set, no recursion. If the search runs long with a thin frontier (a long
-winding corridor, where per-level bigint work would dominate), it
-switches to a padded-bytearray cell BFS for the remaining steps.
+set, no recursion. If the search is inside a long one-wide corridor
+(frontier of one cell at two sparse checks 16 levels apart, in a maze
+big enough for bigint levels to cost), it switches to a
+padded-bytearray cell BFS for the remaining steps, where per-level
+bigint work would dominate; anywhere else it stays with bigints.
 Only the standard library is used.
 """
 
@@ -41,8 +44,8 @@ def _cell_finish(rows, nrows, ncols, visited, frontier, target, dist):
         lsb = v & -v
         i = lsb.bit_length() - 1
         v ^= lsb
-        q, o = divmod(i, ncols)
-        grid[(q + 1) * width + 1 + o] = 35
+        q, o = divmod(i, width)
+        grid[(q + 1) * width + o] = 35
     f = []
     append = f.append
     v = frontier
@@ -50,12 +53,12 @@ def _cell_finish(rows, nrows, ncols, visited, frontier, target, dist):
         lsb = v & -v
         i = lsb.bit_length() - 1
         v ^= lsb
-        q, o = divmod(i, ncols)
-        idx = (q + 1) * width + 1 + o
+        q, o = divmod(i, width)
+        idx = (q + 1) * width + o
         grid[idx] = 35
         append(idx)
-    tq, to = divmod(target, ncols)
-    t = (tq + 1) * width + 1 + to
+    tq, to = divmod(target, width)
+    t = (tq + 1) * width + to
     head = 0
     d = dist
     while head < len(f):
@@ -96,48 +99,60 @@ def _solve_maze(rows, nrows, ncols):
     open_bits = 0
     start = -1
     target = -1
-    # Pack rows bottom-up: row r occupies bits (R-1-r)*C .. (R-r)*C-1,
-    # and inside a row bit (C-1-c) is column c.
-    shift = (nrows - 1) * ncols
+    # Pack rows bottom-up with one wall bit of padding on each side of
+    # every row (stride W = C+2): row r occupies bits (R-1-r)*W ..
+    # (R-r)*W-1, real column c sits at offset C-c inside its block, and
+    # the two padding bits are always 0 in open_bits, so a horizontal
+    # shift can never wrap into the next row's real cells.
+    W = ncols + 2
+    shift = (nrows - 1) * W
     for row in rows:
         bits = int(row.translate(_TRANS), 2)
-        open_bits |= bits << shift
+        open_bits |= bits << (shift + 1)
         s = row.find(b"S")
         if s >= 0:
-            start = shift + (ncols - 1 - s)
+            start = shift + (ncols - s)
         e = row.find(b"E")
         if e >= 0:
-            target = shift + (ncols - 1 - e)
-        shift -= ncols
-
-    full = (1 << (nrows * ncols)) - 1
-    # One C-bit block of 1s per row.
-    rep = full // ((1 << ncols) - 1)
-    # Move to c+1 (bit -1): source must not be the last column (bit 0).
-    mask_hi = full ^ rep
-    # Move to c-1 (bit +1): source must not be the first column (top bit).
-    mask_lo = full ^ (rep << (ncols - 1))
+            target = shift + (ncols - e)
+        shift -= W
 
     frontier = 1 << start
     visited = frontier
     tbit = 1 << target
     dist = 0
+    prev_thin = False
+    # Cell BFS only pays when bigint levels are expensive (big maze);
+    # on small mazes the ints are tiny and bigint levels are nearly free.
+    may_switch = nrows * ncols >= 3000
     while True:
         nxt = (
-            ((frontier & mask_hi) >> 1)
-            | ((frontier & mask_lo) << 1)
-            | (frontier >> ncols)
-            | (frontier << ncols)
-        ) & open_bits & ~visited
+            ((frontier >> 1) | (frontier << 1) | (frontier >> W) | (frontier << W))
+            & open_bits
+            & ~visited
+        )
         dist += 1
         if nxt & tbit:
             return dist
         if not nxt:
             return -1
-        if dist >= 256 and nxt.bit_count() <= 24:
-            # Long thin corridor ahead: per-level bigint work would
-            # dominate, so finish cell by cell instead.
-            return _cell_finish(rows, nrows, ncols, visited, nxt, target, dist)
+        if may_switch and dist & 15 == 0:
+            # Sparse check (every 16 levels, so the bit_count is nearly
+            # free): switch to cell BFS only if the frontier is a single
+            # cell now and was at most 2 at the previous check. A
+            # one-wide corridor stays that thin; an open field only dips
+            # thin briefly, and a lone thin level is usually a
+            # chokepoint before the maze widens again. The visited cap
+            # bounds the cost of marking visited cells into the grid.
+            nbc = nxt.bit_count()
+            if (
+                dist >= 32
+                and nbc <= 1
+                and prev_thin
+                and visited.bit_count() <= 2048
+            ):
+                return _cell_finish(rows, nrows, ncols, visited, nxt, target, dist)
+            prev_thin = nbc <= 2
         visited |= nxt
         frontier = nxt
 
